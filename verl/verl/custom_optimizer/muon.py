@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, Union
 
 import torch
 from torch.optim import Optimizer
@@ -10,11 +10,40 @@ from torch.optim import Optimizer
 logger = logging.getLogger(__name__)
 
 
-def zeropower_via_newtonschulz5(g: torch.Tensor, steps: int) -> torch.Tensor:
+_NS_DTYPES = {
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+    "float64": torch.float64,
+    "fp64": torch.float64,
+}
+
+
+def _resolve_ns_dtype(ns_dtype: Union[torch.dtype, str]) -> torch.dtype:
+    if isinstance(ns_dtype, torch.dtype):
+        if ns_dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
+            raise ValueError(f"Unsupported ns_dtype: {ns_dtype}")
+        return ns_dtype
+    if isinstance(ns_dtype, str):
+        key = ns_dtype.strip().lower()
+        if key in _NS_DTYPES:
+            return _NS_DTYPES[key]
+    raise ValueError(f"Unsupported ns_dtype: {ns_dtype!r}")
+
+
+def zeropower_via_newtonschulz5(
+    g: torch.Tensor,
+    steps: int,
+    ns_dtype: Union[torch.dtype, str] = torch.bfloat16,
+) -> torch.Tensor:
     """Newton-Schulz iteration for approximate orthogonalization."""
-    assert g.ndim == 2
+    if g.ndim != 2:
+        raise ValueError(f"zeropower_via_newtonschulz5 expects a 2D tensor, got ndim={g.ndim}")
     a, b, c = (3.4445, -4.7750, 2.0315)
-    x = g.bfloat16()
+    x = g.to(dtype=_resolve_ns_dtype(ns_dtype))
     if g.size(0) > g.size(1):
         x = x.T
     x = x / (x.norm() + 1e-7)
@@ -153,6 +182,7 @@ class MuonOptimizer(Optimizer):
         momentum: float = 0.95,
         nesterov: bool = True,
         ns_steps: int = 5,
+        ns_dtype: Union[torch.dtype, str] = torch.bfloat16,
         betas: Tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         **kwargs: Any,
@@ -196,12 +226,14 @@ class MuonOptimizer(Optimizer):
                 print(f"Muon AdamW param {param_name} shape={tuple(p.shape)} ndim={p.ndim} type={type(p).__name__}")
                 adamw_params.append(p)
 
+        resolved_ns_dtype = _resolve_ns_dtype(ns_dtype)
         defaults = dict(
             lr=lr,
             weight_decay=weight_decay,
             momentum=momentum,
             nesterov=nesterov,
             ns_steps=ns_steps,
+            ns_dtype=resolved_ns_dtype,
             betas=betas,
             eps=eps,
             is_muon=False,
@@ -217,6 +249,7 @@ class MuonOptimizer(Optimizer):
                     "momentum": momentum,
                     "nesterov": nesterov,
                     "ns_steps": ns_steps,
+                    "ns_dtype": resolved_ns_dtype,
                     "betas": betas,
                     "eps": eps,
                 }
@@ -248,6 +281,7 @@ class MuonOptimizer(Optimizer):
         momentum = group["momentum"]
         nesterov = group["nesterov"]
         ns_steps = group["ns_steps"]
+        ns_dtype = group.get("ns_dtype", torch.bfloat16)
 
         for p in group["params"]:
             g = p.grad
@@ -265,7 +299,9 @@ class MuonOptimizer(Optimizer):
                 g = g.add(buf, alpha=momentum)
             else:
                 g = buf
-            u = zeropower_via_newtonschulz5(g, steps=ns_steps)
+            u = zeropower_via_newtonschulz5(g, steps=ns_steps, ns_dtype=ns_dtype)
+            if u.dtype != p.dtype:
+                u = u.to(dtype=p.dtype)
             adjusted_lr = self._adjust_lr_for_muon(lr, tuple(p.shape))
 
             p.data.mul_(1 - lr * wd)

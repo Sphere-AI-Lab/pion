@@ -46,7 +46,11 @@ def _matrix_exp_truncated(
     left_mult: Optional[torch.Tensor] = None,
     right_mult: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Return the non-identity part of exp(A), optionally multiplied by W."""
+    """Return the non-identity part of exp(A), optionally multiplied on one side by W."""
+    if degree < 1:
+        raise ValueError(f"degree must be >= 1, got {degree}")
+    if left_mult is not None and right_mult is not None:
+        raise ValueError("_matrix_exp_truncated supports at most one of left_mult or right_mult")
     powers = A.clone()
     if left_mult is not None:
         powers = left_mult @ powers
